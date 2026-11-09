@@ -1,4 +1,4 @@
-r"""Tests for the regularized fixed points in clds/postprocessing.py.
+r"""Tests for the regularized fixed points and Gibbs sampling in clds/postprocessing.py.
 
 Run with JAX_ENABLE_X64=1 as
 ```
@@ -19,6 +19,8 @@ from clds.postprocessing import (
     get_fixed_points,
     expected_latent_given_u,
     get_regularized_fixed_points,
+    gibbs_sample_weights,
+    posterior_coefficients,
 )
 
 
@@ -106,3 +108,57 @@ def test_regularized_fixed_points_anchors_follow_rotation(postprocessing_case):
     _, anchors = get_regularized_fixed_points(*args, ROTATE=False)
     _, anchors_rotated = get_regularized_fixed_points(*args, ROTATE=True)
     np.testing.assert_allclose(anchors_rotated, anchors @ H.T, rtol=1e-8, atol=1e-10)
+
+
+# %% Gibbs sampling
+def test_m_step_sample_mean_is_map(postprocessing_case):
+    """With a key, m_step samples the coefficients around the MAP of m_step without key (their
+    conditional posterior mean), and keeps the covariances."""
+    model, params, emissions, conditions, _ = postprocessing_case
+    n = 4000
+    batch_stats, _ = jax.vmap(lambda y, u: model.e_step(params, y, u))(emissions, conditions)
+
+    map_params = model.m_step(params, batch_stats)
+    samples = jax.vmap(lambda k: model.m_step(params, batch_stats, key=k))(
+        jax.random.split(jax.random.key(0), n)
+    )
+
+    for field in model.COEFFICIENTS.values():
+        x, x_map = getattr(samples, field), getattr(map_params, field)
+        # within 5 Monte Carlo standard errors (exact for deterministic, e.g. disabled, ones)
+        excess = jnp.abs(x.mean(0) - x_map) - 5 * x.std(0) / jnp.sqrt(n) - 1e-12
+        assert jnp.all(excess <= 0), f"{field}: mean off the MAP by up to {excess.max():.3g}"
+    for field in ("initial_cov", "dynamics_cov", "emissions_cov"):
+        np.testing.assert_allclose(
+            getattr(samples, field), jnp.broadcast_to(getattr(params, field), getattr(samples, field).shape)
+        )
+
+
+def test_gibbs_sample_weights(postprocessing_case):
+    """Short run sampling the dynamics block: outputs, and the tracked marginal log-likelihood
+    is that of `params` with only A, b replaced by their samples (other blocks stay fixed)."""
+    model, params, emissions, conditions, conditions_range = postprocessing_case
+    num_burnin, num_samples = 2, 3
+    samples, info = gibbs_sample_weights(
+        model, params, emissions, conditions, jax.random.key(0),
+        blocks=("dynamics",), num_burnin=num_burnin, num_samples=num_samples,
+    )
+
+    assert sorted(samples) == ["A", "b"]
+    for c, s in samples.items():
+        assert s.shape == (num_samples,) + getattr(params, model.COEFFICIENTS[c]).shape
+    mll = info["marginal_log_lik"]
+    assert mll.shape == (num_burnin + num_samples,)
+
+    # marginal log-liks over a sweep, mll[burning+k] is the for k-th partially swept params
+    def replaced(i):
+        return params._replace(**{model.COEFFICIENTS[c]: s[i] for c, s in samples.items()})
+
+    np.testing.assert_allclose(mll[0], model.marginal_log_lik(params, emissions, conditions), rtol=1e-10)
+    for i in range(num_samples - 1):
+        expected = model.marginal_log_lik(replaced(i), emissions, conditions)
+        np.testing.assert_allclose(mll[num_burnin + i + 1], expected, rtol=1e-10)
+
+    As, _, bs, _, _ = posterior_coefficients(model, params, samples, conditions_range)
+    T, D = len(conditions_range), model.state_dim
+    assert As.shape == (num_samples, T, D, D) and bs.shape == (num_samples, T, D)

@@ -13,7 +13,16 @@ import jax.numpy as jnp
 import jax.random as jxr
 import pytest
 
-from clds.utils import initialize_basis, ppca, subspace_id, Tm_basis
+from clds.utils import (
+    initialize_basis,
+    lgssm_posterior_sample,
+    lgssm_smoother,
+    ppca,
+    solve_map_regression,
+    solve_regression_sample_posterior,
+    subspace_id,
+    Tm_basis,
+)
 
 
 def _assert_close(actual, expected, atol=0.0, rtol=0.0):
@@ -220,3 +229,74 @@ def test_initialize_basis_rejects_bad_shapes():
         initialize_basis(jnp.zeros((4, 100)), 0.1)
     with pytest.raises(ValueError):
         initialize_basis(jnp.zeros((4, 100, 2)), 0.1, period=[1.0, None, None])
+
+
+# %% Gibbs sampling primitives: Monte Carlo moments against closed forms
+def _random_spd(key, n, scale=1.0):
+    X = jxr.normal(key, (n, n))
+    return scale * (X @ X.T / n + 0.5 * jnp.eye(n))
+
+
+def _assert_moments_close(samples, mean, cov, tol=0.05):
+    """Compare the empirical moments of samples (n, d) to (mean, cov), in units of the standard
+    deviations: |mean error| / sd_i and |cov error| / (sd_i sd_j) must be below tol."""
+    sd = jnp.sqrt(jnp.diag(cov))
+    _assert_close((samples.mean(0) - mean) / sd, jnp.zeros_like(mean), atol=tol)
+    _assert_close(
+        (jnp.cov(samples, rowvar=False) - cov) / jnp.outer(sd, sd), jnp.zeros_like(cov), atol=tol
+    )
+
+
+def test_lgssm_posterior_sample_matches_smoother():
+    """FFBS samples x ~ p(x | y) have the smoother's marginals and lag-one joint moments, and
+    the same marginal log likelihood."""
+    D, N, T, n = 2, 3, 10, 20_000
+    keys = jxr.split(jxr.key(0), 10)
+    lgssm = dict(
+        m0=jxr.normal(keys[0], (D,)),
+        S0=_random_spd(keys[1], D),
+        As=0.5 * jxr.normal(keys[2], (T, D, D)),
+        Q=_random_spd(keys[3], D, 0.3),
+        bs=jxr.normal(keys[4], (T, D)),
+        Cs=jxr.normal(keys[5], (T, N, D)),
+        R=_random_spd(keys[6], N, 0.5),
+        ds=jxr.normal(keys[7], (T, N)),
+        ys=jxr.normal(keys[8], (T, N)),
+    )
+    ll, _, (means, covs, cross) = lgssm_smoother(**lgssm)
+    lls, xs = jax.vmap(lambda k: lgssm_posterior_sample(k, **lgssm))(jxr.split(keys[9], n))
+
+    _assert_close(lls, jnp.full(n, ll), rtol=1e-12)
+    # joint moments of (x_t, x_{t+1}), covering the marginals of all steps and the cross terms
+    for t in range(T - 1):
+        cov_cross = cross[t] - jnp.outer(means[t], means[t + 1])
+        _assert_moments_close(
+            jnp.concatenate([xs[:, t], xs[:, t + 1]], axis=1),
+            jnp.concatenate([means[t], means[t + 1]]),
+            jnp.block([[covs[t], cov_cross], [cov_cross.T, covs[t + 1]]]),
+        )
+
+
+def test_solve_regression_sample_posterior_moments():
+    """Samples of W match the Gaussian posterior written densely in vec form (column-stacked),
+        precision Sigma^{-1} kron ZTZ + I kron Lambda, mean = solve_map_regression,
+    independently of the eigenbasis of Sigma used by the sampler."""
+    P, K, n = 4, 2, 20_000
+    has_prior = [1, 1, 1, 0]  # last feature static (flat prior)
+    keys = jxr.split(jxr.key(1), 4)
+    Z = jxr.normal(keys[0], (30, P))
+    ZTZ, ZTY = Z.T @ Z, Z.T @ jxr.normal(keys[1], (30, K))
+    Sigma = _random_spd(keys[2], K, 3.0)  # non-diagonal
+
+    vec = lambda W: W.T.reshape(-1)  # column stacking
+    precision = jnp.kron(jnp.linalg.inv(Sigma), ZTZ) + jnp.kron(
+        jnp.eye(K), jnp.diag(jnp.asarray(has_prior, float))
+    )
+    cov = jnp.linalg.inv(precision)
+    mean = cov @ vec(ZTY @ jnp.linalg.inv(Sigma))
+    _assert_close(vec(solve_map_regression(ZTZ, ZTY, has_prior, Sigma)), mean, atol=1e-10)
+
+    Ws = jax.vmap(lambda k: solve_regression_sample_posterior(k, ZTZ, ZTY, has_prior, Sigma))(
+        jxr.split(keys[3], n)
+    )
+    _assert_moments_close(jax.vmap(vec)(Ws), mean, cov)

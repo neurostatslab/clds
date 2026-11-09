@@ -7,7 +7,7 @@ Conditioned on these covariates, the data is modeled with linear dynamics.
 This allows for transparent interpretation and tractable Bayesian inference. 
 
 This code package introduces the CLDS generative model, as well as example use cases. For more details, see our [NeurIPS 2025 paper](https://openreview.net/forum?id=xgmMdTTzjj).
-```
+```bibtex
 @inproceedings{
     geadah2025:CLDS,
     title={Modeling Neural Activity with Conditionally Linear Dynamical Systems},

@@ -318,7 +318,7 @@ def gibbs_sample_weights(
            sampling (`utils.lgssm_posterior_sample`),
         2. w ~ p(w | x, y): the coefficients of each regression block, from their Gaussian
            conditional posterior given x (`CLDS.sufficient_stats` of the sampled x, then
-           `CLDS.m_step` with a key, i.e. `utils.sample_regression_posterior`).
+           `CLDS.m_step` with a key, i.e. `utils.solve_regression_sample_posterior`).
     Each sweep costs about one EM iteration. GP weights have their N(0, I) prior, static
     coefficients a flat prior (the Lambda part).
 
