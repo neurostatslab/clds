@@ -254,6 +254,52 @@ def lgssm_smoother(
     return ll, filter_results, smoother_results
 
 
+def lgssm_posterior_sample(
+    key: jax.random.PRNGKey,
+    m0: Float[Array, "latent_dim"],
+    S0: Float[Array, "latent_dim latent_dim"],
+    As: Float[Array, "ntime latent_dim latent_dim"],
+    Q: Float[Array, "latent_dim latent_dim"],
+    bs: Float[Array, "ntime latent_dim"],
+    Cs: Float[Array, "ntime emission_dim latent_dim"],
+    R: Float[Array, "emission_dim emission_dim"],
+    ys: Float[Array, "ntime emission_dim"],
+    ds: Float[Array, "ntime emission_dim"] = None,
+):
+    r"""Draw a latent trajectory x_{0:T-1} ~ p(x | y) by forward filtering, backward sampling:
+        x_{T-1} ~ N(m_{T-1}, P_{T-1}),
+        x_t | x_{t+1} ~ N(m_t + G_t (x_{t+1} - A_t m_t - b_t), P_t - G_t (A_t P_t A_t^T + Q) G_t^T),
+    with (m_t, P_t) the filtered moments and G_t = P_t A_t^T (A_t P_t A_t^T + Q)^{-1} the smoother
+    gain, as in `lgssm_smoother`. Also returns the marginal log likelihood of the filter.
+    """
+    num_timesteps = len(ys)
+    ll, filtered_means, filtered_covs = lgssm_filter(
+        m0=m0, S0=S0, As=As, Q=Q, bs=bs, Cs=Cs, R=R, ds=ds, ys=ys
+    )
+
+    def _step(x_next, args):
+        key, t, filtered_mean, filtered_cov = args
+        pred_cov = As[t] @ filtered_cov @ As[t].T + Q
+        G = psd_solve(pred_cov, As[t] @ filtered_cov).T
+        mean = filtered_mean + G @ (x_next - As[t] @ filtered_mean - bs[t])
+        cov = symmetrize(filtered_cov - G @ pred_cov @ G.T)
+        x = jax.random.multivariate_normal(key, mean, cov, method="eigh")
+        return x, x
+
+    keys = jax.random.split(key, num_timesteps)
+    x_last = jax.random.multivariate_normal(
+        keys[-1], filtered_means[-1], filtered_covs[-1], method="eigh"
+    )
+    args = (
+        keys[:-1][::-1],
+        jnp.arange(num_timesteps - 2, -1, -1),
+        filtered_means[:-1][::-1],
+        filtered_covs[:-1][::-1],
+    )
+    _, xs = jax.lax.scan(_step, x_last, args)
+    return ll, jnp.vstack((xs[::-1], x_last[None]))
+
+
 # %%
 def squared_exponential_spectral_measure(m, sigma, kappa):
     C_inf = float(mpmath.jtheta(3, 0.0, mpmath.exp(-2 * mpmath.pi**2 * kappa**2)))
@@ -571,6 +617,28 @@ def solve_map_regression(ZTZ, ZTY, has_prior, Sigma):
         # flat prior: ordinary least squares, independent of Sigma
         W = psd_solve(ZTZ, ZTY)
     return W
+
+def solve_regression_sample_posterior(key, ZTZ, ZTY, has_prior, Sigma):
+    r'''
+    Sample W from its Gaussian posterior in the regression y = W^T z + N(0, Sigma), with the
+    priors of `solve_map_regression`, whose solution is the posterior mean.
+
+    In the eigenbasis of Sigma = U diag(s) U^T, the columns of W U are independent, the i-th
+    with precision ZTZ / s_i + Lambda (Lambda = diag(has_prior), and the N(0, 1) prior is
+    invariant to the rotation U). A sample is W = W_map + E U^T, where the column E_i solves
+    L_i^T E_i = eps_i, with L_i L_i^T = ZTZ / s_i + Lambda and eps_i ~ N(0, I).
+    '''
+    W_map = solve_map_regression(ZTZ, ZTY, has_prior, Sigma)
+    Lambda = jnp.diag(jnp.asarray(has_prior, dtype=ZTZ.dtype))
+    s, U = jnp.linalg.eigh(Sigma)
+
+    def noise(s_j, eps_j):
+        L = jnp.linalg.cholesky(symmetrize(ZTZ / s_j + Lambda))
+        return jax.scipy.linalg.solve_triangular(L.T, eps_j, lower=False)
+
+    eps = jax.random.normal(key, W_map.shape, dtype=W_map.dtype)
+    E = jax.vmap(noise, in_axes=(0, 1), out_axes=1)(s, eps)
+    return W_map + E @ U.T
 
 def residual_covariance(ZTZ, ZTY, YTY, N, W):
     """Expected residual second moment."""

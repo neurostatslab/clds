@@ -680,10 +680,42 @@ class CLDS:
     ):
         """
         Compute the expected sufficient statistics (ZTZ, ZTY, YTY, N) of the "initial",
-        "dynamics" and "emissions" regression blocks under the smoothing posterior.
-        Each block regresses its target on the features z_t = [Phi_x(u_t) kron x_t ; Phi_1(u_t)],
-        where Phi_x and Phi_1 are the bases of the coefficient on x and of the bias
-        (the constant [1] for a static coefficient), evaluated at the conditions u_t = inputs[t].
+        "dynamics" and "emissions" regression blocks under the smoothing posterior
+        (see `sufficient_stats`).
+        """
+        if inputs is None:
+            inputs = jnp.zeros((emissions.shape[0], 1))
+
+        # Run the smoother to get posterior expectations
+        marginal_loglik, _, smoother_results = self.smoother(
+            params, emissions, inputs, mask
+        )
+        Ex, Vx, Expxn = smoother_results
+        ExxT = Vx + jnp.einsum("ti,tj->tij", Ex, Ex)
+
+        stats = self.sufficient_stats(Ex, ExxT, Expxn, emissions, inputs, mask)
+        return stats, marginal_loglik
+
+    def sufficient_stats(
+        self,
+        Ex: Float[Array, "num_timesteps state_dim"],
+        ExxT: Float[Array, "num_timesteps state_dim state_dim"],
+        Expxn: Float[Array, "num_timesteps-1 state_dim state_dim"],
+        emissions: Float[Array, "num_timesteps emission_dim"],
+        inputs: Float[Array, "num_timesteps input_dim"],
+        mask: Optional[Float[Array, "num_timesteps"]] = None,
+    ):
+        """
+        Sufficient statistics (ZTZ, ZTY, YTY, N) of the "initial", "dynamics" and "emissions"
+        regression blocks, given the moments Ex = E[x_t], ExxT = E[x_t x_t^T] and
+        Expxn = E[x_t x_{t+1}^T] of the latents. Each block regresses its target on the features
+        z_t = [Phi_x(u_t) kron x_t ; Phi_1(u_t)], where Phi_x and Phi_1 are the bases of the
+        coefficient on x and of the bias (the constant [1] for a static coefficient), evaluated at
+        the conditions u_t = inputs[t].
+
+        With smoothed moments these are the expected statistics of the E-step; with a sampled
+        trajectory x (Ex = x, ExxT = x x^T, Expxn = x_t x_{t+1}^T) they are the exact statistics
+        of the regressions given x, as used in Gibbs sampling.
         """
         def features(c, u, valid=None):
             """Basis of coefficient c at conditions u, zeroed at invalid steps (None if disabled)."""
@@ -696,25 +728,15 @@ class CLDS:
             num_timesteps = mask.sum().astype(int)
         else:
             num_timesteps = emissions.shape[0]
-
-        if inputs is None:
-            inputs = jnp.zeros((emissions.shape[0], 1))
-
-        # Run the smoother to get posterior expectations
-        marginal_loglik, _, smoother_results = self.smoother(
-            params, emissions, inputs, mask
-        )
-        Ex, Vx, Expxn = smoother_results
         y = emissions
 
         # zero out padded steps so they do not contribute to any stats;
         # transition t -> t+1 is valid iff mask[t+1]
         if mask is not None:
             Ex = jnp.where(mask[:, None], Ex, 0.0)
-            Vx = jnp.where(mask[:, None, None], Vx, 0.0)
+            ExxT = jnp.where(mask[:, None, None], ExxT, 0.0)
             Expxn = jnp.where(mask[1:, None, None], Expxn, 0.0)
             y = jnp.where(mask[:, None], y, 0.0)
-        ExxT = Vx + jnp.einsum("ti,tj->tij", Ex, Ex)
 
         ## initial state: x[0] = m(u[0]) + noise
         # slice with [:1] to keep the leading time axis (a single step) expected by regression_stats
@@ -753,15 +775,23 @@ class CLDS:
             "initial": init_stats,
             "dynamics": dynamics_stats,
             "emissions": emissions_stats,
-        }, marginal_loglik
+        }
 
     def m_step(
         self,
         params: ParamsCLDS,
         batch_stats: Tuple,  # inputs: Optional[Float[Array, "num_timesteps input_dim"]]=None,
+        key: Optional[jxr.PRNGKey] = None,
     ) -> ParamsCLDS:
-        def fit_block(block, stats, Sigma, update_Sigma=True):
-            '''Fit the regression of one block and unpack W into its (weights, bias, Sigma)'''
+        """
+        Update the coefficients of each regression block from the sufficient statistics: by
+        default to their MAP estimate, also updating the covariances; given a `key`, to a sample
+        of their Gaussian conditional posterior (Gibbs step), keeping the covariances.
+        """
+        keys = (None,) * 3 if key is None else jxr.split(key, 3)
+
+        def fit_block(block, stats, Sigma, update_Sigma=True, key=None):
+            '''Fit (or sample) the regression of one block and unpack W into its (weights, bias, Sigma)'''
             lin_coef, bias_coef = self.BLOCKS[block]
             n_lin  = self._n_basis(lin_coef) * self.state_dim if lin_coef else 0
             n_bias = self._n_basis(bias_coef) if self._has(bias_coef) else 0
@@ -770,9 +800,12 @@ class CLDS:
             has_prior = [lin_coef in self.gp_priors] * n_lin + \
                         [bias_coef in self.gp_priors] * n_bias
 
-            W = utils.solve_map_regression(*stats[:2], has_prior, Sigma)
-            if update_Sigma:
-                Sigma = utils.residual_covariance(*stats, W)
+            if key is None:
+                W = utils.solve_map_regression(*stats[:2], has_prior, Sigma)
+                if update_Sigma:
+                    Sigma = utils.residual_covariance(*stats, W)
+            else:
+                W = utils.solve_regression_sample_posterior(key, *stats[:2], has_prior, Sigma)
 
             # (n_basis * input_dim, output_dim) -> (n_basis, output_dim, input_dim)
             output_dim = W.shape[1]
@@ -797,8 +830,9 @@ class CLDS:
 
         _, m, S = fit_block(
             block="initial", 
-            stats=stats["initial"], 
-            Sigma=params.initial_cov
+            stats=stats["initial"],
+            Sigma=params.initial_cov,
+            key=keys[0],
             )
 
         # with fix_Q, Q stays the identity (for identifiability)
@@ -807,12 +841,14 @@ class CLDS:
             stats=stats["dynamics"],
             Sigma=jnp.eye(self.state_dim) if self.fix_Q else params.dynamics_cov,
             update_Sigma=not self.fix_Q,
+            key=keys[1],
         )
 
         Cs, ds, R = fit_block(
             block="emissions", 
-            stats=stats["emissions"], 
-            Sigma=params.emissions_cov
+            stats=stats["emissions"],
+            Sigma=params.emissions_cov,
+            key=keys[2],
             )
 
         params = ParamsCLDS(

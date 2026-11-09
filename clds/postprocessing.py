@@ -4,13 +4,16 @@ Helper functions for postprocessing, given trained models
 
 import jax
 import jax.numpy as jnp
+import jax.random as jxr
 from jaxtyping import Float, Array
-from typing import Tuple
+from typing import Dict, Iterable, Optional, Tuple
 from functools import partial
 from scipy.stats import binned_statistic_2d
 from tqdm import tqdm
+from tqdm.auto import trange
 
 from .models import ParamsCLDS, CLDS, WeightSpaceGaussianProcess
+from .utils import lgssm_posterior_sample
 
 
 def identifiability_transform(params):
@@ -277,3 +280,118 @@ def compute_composite_dynamics(
             composite_F = composite_F.at[x_id, y_id].set(Fx)
 
     return x_bin_edges[:-1], y_bin_edges[:-1], composite_F.T, U_per_bin, bin_counts
+
+# %% Posterior sampling
+
+def posterior_coefficients(
+    model: CLDS,
+    params: ParamsCLDS,
+    samples: Dict[str, Array],
+    conditions_range: Float[Array, "T M"],
+) -> Tuple[Array, Array, Array, Array, Array]:
+    """
+    Evaluate the coefficients (As, Cs, bs, ds, m0) at `conditions_range` 
+    for each posterior sample; unsampled parameters are taken from `params`.
+    Each output has a leading `num_samples dimension`, followed by those of
+    `CLDS.params_to_coefficients`, e.g. As: (num_samples, T, D, D).
+    """
+
+    def evaluate(weights):
+        p = params._replace(**{model.COEFFICIENTS[c]: w for c, w in weights.items()})
+        return model.params_to_coefficients(p, conditions_range)
+
+    return jax.vmap(evaluate)(samples)
+
+def gibbs_sample_weights(
+    model: CLDS,
+    params: ParamsCLDS,
+    emissions: Float[Array, "B T emission_dim"],
+    conditions: Float[Array, "B T M"],
+    key: jxr.PRNGKey,
+    blocks: Iterable[str] = ("initial", "dynamics", "emissions"),
+    num_burnin: int = 100,
+    num_samples: int = 1000,
+) -> Tuple[Dict[str, Array], Dict[str, Array]]:
+    r"""
+    Sample the posterior of the coefficients {A, b, C, d, m} by Gibbs sampling, alternating
+        1. x ~ p(x | y, w): a latent trajectory per trial, by forward filtering, backward
+           sampling (`utils.lgssm_posterior_sample`),
+        2. w ~ p(w | x, y): the coefficients of each regression block, from their Gaussian
+           conditional posterior given x (`CLDS.sufficient_stats` of the sampled x, then
+           `CLDS.m_step` with a key, i.e. `utils.sample_regression_posterior`).
+    Each sweep costs about one EM iteration. GP weights have their N(0, I) prior, static
+    coefficients a flat prior (the Lambda part).
+
+    Only the coefficients of `blocks` (among "initial": m, "dynamics": A, b, "emissions": C, d)
+    are sampled; the covariances S0, Q, R and the coefficients of the other blocks are held
+    fixed at their value in `params`, e.g. the EM estimate, which is also the starting point.
+
+    Notes:
+        - With Q = I, the likelihood is invariant to latent rotations x -> O x
+          (A -> O A O^T, C -> C O^T, ...) up to the fixed S0, so sampling both the "dynamics"
+          and "emissions" blocks can drift along rotations; blocks=("dynamics",) keeps C fixed.
+        - Masks are not supported yet.
+
+    Args:
+        blocks: regression blocks whose coefficients are sampled.
+        num_burnin: number of initial sweeps discarded.
+        num_samples: number of posterior samples, one per sweep after burn-in.
+
+    Returns:
+        samples: dict {c: Float[Array, "num_samples *weights.shape"]} of the sampled coefficients
+            (weights for GP coefficients, values for static ones).
+        info: dict with "marginal_log_lik", of shape (num_burnin + num_samples,), the marginal
+            log-likelihood of the parameters at the start of each sweep.
+    """
+    unknown = set(blocks) - model.BLOCKS.keys()
+    if unknown:
+        raise ValueError(f"Unknown blocks {sorted(unknown)}, expected a subset of {list(model.BLOCKS)}.")
+    sampled = [c for b in blocks for c in model.BLOCKS[b] if c is not None and model._has(c)]
+    fields = [model.COEFFICIENTS[c] for c in sampled]
+
+    def trial_stats(key, y, u, p):
+        """Sample the latents of one trial, and return the regression statistics given them."""
+        As, Cs, bs, ds, m0 = model.params_to_coefficients(p, u)
+        ll, x = lgssm_posterior_sample(
+            key, m0, p.initial_cov, As, p.dynamics_cov, bs, Cs, p.emissions_cov, y, ds
+        )
+        stats = model.sufficient_stats(
+            Ex=x,
+            ExxT=jnp.einsum("ti,tj->tij", x, x),
+            Expxn=jnp.einsum("ti,tj->tij", x[:-1], x[1:]),
+            emissions=y,
+            inputs=u,
+        )
+        return stats, ll
+
+    @jax.jit
+    def gibbs_step(p, key):
+        x_key, w_key = jxr.split(key)
+        x_keys = jxr.split(x_key, emissions.shape[0])
+        batch_stats, lls = jax.vmap(trial_stats, in_axes=(0, 0, 0, None))(
+            x_keys, emissions, conditions, p
+        )
+        sampled_params = model.m_step(p, batch_stats, key=w_key)
+        # only update the sampled coefficients
+        p = p._replace(**{f: getattr(sampled_params, f) for f in fields})
+        return p, lls.sum()
+
+    num_steps = num_burnin + num_samples
+    samples, marginal_log_liks = [], []
+
+    pbar = trange(num_steps)
+    pbar.set_description("jit compiling ...")
+    for i, step_key in zip(pbar, jxr.split(key, num_steps)):
+        params, marginal_log_lik = gibbs_step(params, step_key)
+        marginal_log_liks.append(marginal_log_lik)
+        if i >= num_burnin:
+            samples.append({c: getattr(params, model.COEFFICIENTS[c]) for c in sampled})
+
+        pbar.set_description(
+            f"{'Burn-in' if i < num_burnin else 'Sampling'} {i+1}/{num_steps}, "
+            f"marginal log-lik = {marginal_log_lik:.2f}"
+        )
+
+    # stack over samples: leading axis num_samples
+    samples = jax.tree_util.tree_map(lambda *x: jnp.stack(x), *samples)
+    return samples, {"marginal_log_lik": jnp.stack(marginal_log_liks)}
